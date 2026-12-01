@@ -62,6 +62,14 @@ export default {
         return json({ ready: st.ready, results: await searchBooks(env, q) }, 200, cors);
       }
 
+      // ---- بلاغ «لم أجد الحديث» من الموقع ----
+      if (url.pathname === "/report" && request.method === "POST") {
+        if (!allowed(origin, env)) return json({ error: "origin" }, 403, cors);
+        const body = await request.json().catch(() => ({}));
+        const r = await submitReport(env, String(body.text || ""), String(body.query || ""), "الموقع");
+        return json(r, r.ok ? 200 : 429, cors);
+      }
+
       // ---- فحص الاتصال بالدرر (للتشخيص) ----
       if (url.pathname === "/test") {
         const q = (url.searchParams.get("q") || "انما الاعمال بالنيات").trim().slice(0, 200);
@@ -99,7 +107,7 @@ export default {
         const hook = url.origin + "/telegram";
         const r1 = await tg(env, "setWebhook", {
           url: hook, secret_token: env.WEBHOOK_SECRET,
-          allowed_updates: ["message"], drop_pending_updates: true,
+          allowed_updates: ["message", "callback_query"], drop_pending_updates: true,
         });
         await tg(env, "setMyCommands", { commands: [
           { command: "start", description: "طريقة الاستعمال" },
@@ -130,6 +138,17 @@ export default {
 //  تيليجرام
 // ============================================================
 async function handleUpdate(update, env) {
+  const cq = update.callback_query;
+  if (cq) {
+    if (cq.data === "rep" && cq.message) {
+      const qs = [...String(cq.message.text || "").matchAll(/📌 «([^»]+)»/g)].map(x => x[1]);
+      const heard = (String(cq.message.text || "").match(/سمعتُ في المقطع:\n«([^»]+)»/) || [])[1] || "";
+      const r = await submitReport(env, heard || qs.join(" | "), qs.join(" | "), "البوت" + (cq.from && cq.from.username ? " (@" + cq.from.username + ")" : ""));
+      await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: r.ok ? "✅ أُرسل للمراجعة، جزاك الله خيراً" : r.msg, show_alert: !r.ok });
+      if (r.ok) await tg(env, "editMessageReplyMarkup", { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [[{ text: "✅ أُرسل للمراجعة", callback_data: "done" }]] } });
+    } else await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+    return;
+  }
   const m = update.message;
   if (!m || !m.chat) return;
   const chat = m.chat.id;
@@ -149,6 +168,13 @@ async function handleUpdate(update, env) {
       "إعداد: محمد الأمين المرتجي الوافي — ادعوا له 🤍\n" + site);
   }
   if (t === "/site") return send(env, chat, "🔍 موقع التحقق من الحديث:\n" + site);
+  if (t.startsWith("/owner")) {
+    if (!env.DB) return send(env, chat, "⚠️ قاعدة البيانات غير مربوطة.");
+    if (t.split(/\s+/)[1] !== env.WEBHOOK_SECRET) return send(env, chat, "❌ اكتب: /owner ثم مسافة ثم كلمة السر WEBHOOK_SECRET");
+    await ensureSchema(env);
+    await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('owner', ?)").bind(String(chat)).run();
+    return send(env, chat, "✅ تم. ستصلك هنا الأحاديث التي لم يجدها الموقع أو البوت ويرسلها الناس للمراجعة.");
+  }
   if (t === "/status") {
     const st = await libStatus(env);
     return send(env, chat, st.ready ? "📚 مكتبة كتب السنة التسعة جاهزة ✅ (" + st.done + " باباً)" :
@@ -183,7 +209,7 @@ async function handleUpdate(update, env) {
     }
     if (!transcript.trim()) return edit(env, chat, wait, "⚠️ لم أسمع كلاماً واضحاً في المقطع. اكتب نص الحديث أو سجّله بصوتك 🎤.");
     const out = await checkText((t ? t + "\n" : "") + transcript, env);
-    return edit(env, chat, wait, formatReply(out, site, transcript));
+    return edit(env, chat, wait, formatReply(out, site, transcript), reportMarkup(out));
   }
 
   if (!t) return send(env, chat, "أرسل نص الحديث، أو رسالة صوتية، أو فيديو 🌿");
@@ -201,7 +227,11 @@ async function handleUpdate(update, env) {
 
   await tg(env, "sendChatAction", { chat_id: chat, action: "typing" });
   const out = await checkText(t, env);
-  return send(env, chat, formatReply(out, site, ""));
+  return send(env, chat, formatReply(out, site, ""), reportMarkup(out));
+}
+function reportMarkup(out) {
+  const miss = out.items.some(it => it.notInBooks || (!it.error && !it.results.length) || (it.source === "books" && it.results.length && !it.results[0].exact));
+  return miss ? { inline_keyboard: [[{ text: "📩 لم أجد الحديث؟ أرسله للمراجعة", callback_data: "rep" }]] } : undefined;
 }
 
 function formatReply(out, site, transcript) {
@@ -254,6 +284,7 @@ function formatReply(out, site, transcript) {
   const usedBooks = out.items.some(it => it.source === "books");
   const usedDorar = out.items.some(it => it.source === "dorar");
   lines.push(usedBooks && !usedDorar ? "المصدر: كتب السنة التسعة، مع أحكام الألباني وغيره" : "المصدر: الموسوعة الحديثية — الدرر السنية");
+  lines.push("ℹ️ هذه أداة تحذير وإرشاد، وليست فتوى: ما ثبت فانشره، وما لم تجده فتوقف عنه، وما اشتبه عليك فاسأل أهل العلم:\nhttps://www.islamweb.net/ar/fatwa/");
   lines.push("🔍 " + site);
   lines.push("إعداد: محمد الأمين المرتجي الوافي — ادعوا له 🤍");
   return lines.join("\n").slice(0, 4000);
@@ -500,8 +531,10 @@ async function importBatch(env, maxSections = 6, maxChars = 700000) {
   if (done.size >= PLAN_TOTAL) await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('ready', '1')").run();
   return { ready: done.size >= PLAN_TOTAL, done: done.size, total: PLAN_TOTAL, added, errors };
 }
+const STOP = new Set("ما من في علي الي عن ان انه الا كل يوم الله قال يقول هو هي له لها لهم لا او ثم قد كان فيه فيها عليه عليها به بها ذلك هذا هذه التي الذي اذا اذ لم لن مع حتي بين وما ومن وفي ولا فان وان صلي وسلم رسول النبي".split(" "));
 async function searchBooks(env, q) {
   const w = nk(q).split(" ").filter(x => x.length > 1).slice(0, 12);
+  const distinct = [...new Set(w.filter(x => !STOP.has(x)))];
   if (w.length < 2) return [];
   const tries = [w.slice(0, 8), w.slice(0, 5), w.slice(1, 5), w.slice(2, 6), w.slice(0, 3)].filter(a => a.length >= 2);
   const seen = new Set();
@@ -512,9 +545,10 @@ async function searchBooks(env, q) {
       const res = (r.results || []).map(x => {
         const [gk, gt] = String(x.g).split("|");
         const kw = new Set(String(x.k).split(" "));
-        const cov = w.filter(y => kw.has(y)).length / w.length;
-        return { text: x.t, book: x.b, num: x.n, grade: gk || "u", gradeText: gt || "", exact: cov >= 0.85 };
-      }).sort((a, c) => c.exact - a.exact);
+        const base = distinct.length ? distinct : w;
+        const cov = base.filter(y => kw.has(y)).length / base.length;
+        return { text: x.t, book: x.b, num: x.n, grade: gk || "u", gradeText: gt || "", exact: cov >= 0.85, cov };
+      }).filter(x => x.cov >= 0.6).sort((a, c) => c.cov - a.cov).filter((x, i, arr) => arr.findIndex(y => y.book === x.book && y.num === x.num) === i);
       if (res.length) return res;
     }
   }
@@ -571,14 +605,45 @@ async function tg(env, method, body) {
   });
   return r.json();
 }
-async function send(env, chat, msg) {
-  const r = await tg(env, "sendMessage", { chat_id: chat, text: msg, disable_web_page_preview: true });
+async function send(env, chat, msg, markup) {
+  const body = { chat_id: chat, text: msg, disable_web_page_preview: true };
+  if (markup) body.reply_markup = markup;
+  const r = await tg(env, "sendMessage", body);
   return r.result && r.result.message_id;
 }
-async function edit(env, chat, id, msg) {
-  if (!id) return send(env, chat, msg);
-  const r = await tg(env, "editMessageText", { chat_id: chat, message_id: id, text: msg, disable_web_page_preview: true });
-  if (!r.ok) return send(env, chat, msg);
+async function edit(env, chat, id, msg, markup) {
+  if (!id) return send(env, chat, msg, markup);
+  const body = { chat_id: chat, message_id: id, text: msg, disable_web_page_preview: true };
+  if (markup) body.reply_markup = markup;
+  const r = await tg(env, "editMessageText", body);
+  if (!r.ok) return send(env, chat, msg, markup);
+}
+// ---- بلاغات «لم أجد الحديث» تصل إلى صاحب البوت ----
+async function submitReport(env, text, query, from) {
+  text = String(text).replace(/\s+/g, " ").trim().slice(0, 1500);
+  query = String(query).replace(/\s+/g, " ").trim().slice(0, 300);
+  if (!text && !query) return { ok: false, msg: "لا يوجد نص" };
+  if (!env.DB || !env.BOT_TOKEN) return { ok: false, msg: "الخدمة غير مهيأة" };
+  await ensureSchema(env);
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS reports (k TEXT PRIMARY KEY, t TEXT, q TEXT, src TEXT, n INTEGER, ts INTEGER)").run();
+  const owner = await env.DB.prepare("SELECT v FROM meta WHERE k = 'owner'").first();
+  if (!owner) return { ok: false, msg: "لم يُفعَّل استقبال البلاغات بعد" };
+  const day = Math.floor(Date.now() / 86400000) * 86400000;
+  const c = await env.DB.prepare("SELECT count(*) AS c FROM reports WHERE ts >= ?").bind(day).first();
+  if (c && c.c >= 60) return { ok: false, msg: "وصلنا الحد اليومي للبلاغات، حاول غداً" };
+  const key = nk(query || text).slice(0, 120);
+  const old = await env.DB.prepare("SELECT n FROM reports WHERE k = ?").bind(key).first();
+  if (old) {
+    await env.DB.prepare("UPDATE reports SET n = n + 1 WHERE k = ?").bind(key).run();
+    return { ok: true, dup: true };
+  }
+  await env.DB.prepare("INSERT INTO reports (k, t, q, src, n, ts) VALUES (?, ?, ?, ?, 1, ?)").bind(key, text, query, from, Date.now()).run();
+  await tg(env, "sendMessage", { chat_id: owner.v, disable_web_page_preview: true, text:
+    "📩 بلاغ جديد: حديث لم يُعثر عليه\nالمصدر: " + from +
+    (query ? "\n\n🔎 كلمات البحث:\n«" + query + "»" : "") +
+    (text && text !== query ? "\n\n📝 النص كاملاً:\n«" + text + "»" : "") +
+    "\n\nللمراجعة:\nhttps://dorar.net/hadith/search?q=" + encodeURIComponent(query || text.slice(0, 80)) });
+  return { ok: true };
 }
 function allowed(origin, env) {
   if (env.SITE_URL && new URL(env.SITE_URL).origin === origin) return true;
