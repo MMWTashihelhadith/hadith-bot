@@ -1,1 +1,10 @@
+name = "hadith"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+keep_vars = true
 
+[ai]
+binding = "AI"
+
+[vars]
+SITE_URL = "https://mmwtashihelhadith.github.io/hadith/MMWTashihelhadith.html"
