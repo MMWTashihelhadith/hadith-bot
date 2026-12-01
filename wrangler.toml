@@ -6,5 +6,13 @@ keep_vars = true
 [ai]
 binding = "AI"
 
+[[d1_databases]]
+binding = "DB"
+database_name = "hadith-db"
+database_id = "0d97413f-6b8f-4b28-b8a9-a587e6a30b7a"
+
+[triggers]
+crons = ["* * * * *"]
+
 [vars]
 SITE_URL = "https://mmwtashihelhadith.github.io/hadith/MMWTashihelhadith.html"
