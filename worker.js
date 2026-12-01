@@ -39,6 +39,15 @@ export default {
         return json(data, 200, { ...cors, "Cache-Control": "public, max-age=86400" });
       }
 
+      // ---- فحص الاتصال بالدرر (للتشخيص) ----
+      if (url.pathname === "/test") {
+        const q = (url.searchParams.get("q") || "انما الاعمال بالنيات").trim().slice(0, 200);
+        const diag = [];
+        let n = -1, err = "";
+        try { n = parseDorar((await dorarRaw(q, diag)).ahadith.result || "").length; } catch (e) { err = String(e.message || e); }
+        return json({ colo: request.cf && request.cf.colo, query: q, results: n, error: err, attempts: diag }, 200, cors);
+      }
+
       // ---- بحث كامل (نص → أحاديث مستخرجة → نتائج) ----
       if (url.pathname === "/check" && request.method === "POST") {
         if (!allowed(origin, env)) return json({ error: "origin" }, 403, cors);
@@ -170,6 +179,10 @@ function formatReply(out, site, transcript) {
   for (const it of out.items) {
     lines.push("━━━━━━━━━━━━");
     lines.push("📌 «" + clip(it.query, 120) + "»");
+    if (it.error) {
+      lines.push("⚠️ تعذّر الاتصال بالموسوعة الحديثية الآن، فلم أستطع التحقق.\nأعد الإرسال بعد قليل، أو ابحث مباشرة:\nhttps://dorar.net/hadith/search?q=" + encodeURIComponent(it.query));
+      continue;
+    }
     if (!it.results.length) {
       lines.push("🔴 لم يُعثر عليه في الموسوعة الحديثية للدرر السنية.\nما لا يوجد في كتب الحديث لا يجوز نسبته إلى النبي ﷺ حتى يثبت.");
       continue;
@@ -198,23 +211,26 @@ async function checkText(textIn, env) {
   const queries = await extractHadiths(textIn, env);
   const items = [];
   for (const q of queries.slice(0, 3)) {
-    let results = [];
+    let results = [], failed = 0, tries = 0;
     for (const sq of shorten(q)) {
-      try { results = parseDorar((await dorarRaw(sq))?.ahadith?.result || ""); } catch (e) { results = []; }
+      tries++;
+      try { results = parseDorar((await dorarRaw(sq))?.ahadith?.result || ""); } catch (e) { failed++; results = []; console.log("dorar", e && e.message); }
       if (results.length) break;
     }
-    items.push({ query: q, results });
+    items.push({ query: q, results, error: !results.length && failed === tries });
   }
   return { items };
 }
 
-async function dorarRaw(q) {
+async function dorarRaw(q, diag) {
   const r = await fetch(DORAR + encodeURIComponent(q), {
     headers: { "User-Agent": "Mozilla/5.0 (hadith-check)", "Accept": "application/json,text/plain,*/*" },
     cf: { cacheTtl: 86400, cacheEverything: true },
   });
   const raw = await r.text();
+  if (diag) diag.push({ status: r.status, type: r.headers.get("content-type"), len: raw.length, head: raw.slice(0, 120) });
   const a = raw.indexOf("{"), b = raw.lastIndexOf("}");
+  if (!r.ok || a < 0) throw new Error("dorar status " + r.status);
   return JSON.parse(raw.slice(a, b + 1));
 }
 
@@ -379,5 +395,4 @@ function json(o, status = 200, h = {}) {
 function text(s, status = 200) {
   return new Response(s, { status, headers: { "Content-Type": "text/plain; charset=utf-8" } });
 }
-
 
