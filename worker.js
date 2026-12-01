@@ -548,7 +548,7 @@ async function searchBooks(env, q) {
         const base = distinct.length ? distinct : w;
         const cov = base.filter(y => kw.has(y)).length / base.length;
         return { text: x.t, book: x.b, num: x.n, grade: gk || "u", gradeText: gt || "", exact: cov >= 0.85, cov };
-      }).filter(x => x.cov >= 0.6).sort((a, c) => c.cov - a.cov).filter((x, i, arr) => arr.findIndex(y => y.book === x.book && y.num === x.num) === i);
+      }).filter(x => x.cov >= 0.75).sort((a, c) => c.cov - a.cov).filter((x, i, arr) => arr.findIndex(y => y.book === x.book && y.num === x.num) === i);
       if (res.length) return res;
     }
   }
