@@ -126,6 +126,11 @@ async function handleUpdate(update, env) {
       "إعداد: محمد الأمين المرتجي الوافي — ادعوا له 🤍\n" + site);
   }
   if (t === "/site") return send(env, chat, "🔍 موقع التحقق من الحديث:\n" + site);
+  if (t === "/diag") {
+    const diag = []; let n = -1, err = "";
+    try { n = parseDorar((await dorarRaw("انما الاعمال بالنيات", diag)).ahadith.result || "").length; } catch (e) { err = String(e.message || e); }
+    return send(env, chat, "diag\nresults: " + n + "\nerror: " + err + "\n" + JSON.stringify(diag).slice(0, 600));
+  }
 
   const media = m.voice || m.audio || m.video || m.video_note ||
     (m.document && /^(audio|video)\//.test(m.document.mime_type || "") ? m.document : null);
@@ -225,7 +230,6 @@ async function checkText(textIn, env) {
 async function dorarRaw(q, diag) {
   const r = await fetch(DORAR + encodeURIComponent(q), {
     headers: { "User-Agent": "Mozilla/5.0 (hadith-check)", "Accept": "application/json,text/plain,*/*" },
-    cf: { cacheTtl: 86400, cacheEverything: true },
   });
   const raw = await r.text();
   if (diag) diag.push({ status: r.status, type: r.headers.get("content-type"), len: raw.length, head: raw.slice(0, 120) });
