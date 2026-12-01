@@ -12,12 +12,17 @@
 //   OPENAI_API_KEY  (سري)  مفتاح OpenAI لتحويل الصوت إلى نص
 //   WEBHOOK_SECRET  (سري)  أي كلمة سر طويلة من اختيارك
 //   SITE_URL        (نص)   رابط موقعك
+//   DB              (D1)   مكتبة كتب السنة التسعة (تُملأ تلقائياً كل دقيقة)
 // ============================================================
 
 const DORAR = "https://dorar.net/dorar_api.json?skey=";
 const MAX_BYTES = 20 * 1024 * 1024;
 
 export default {
+  async scheduled(event, env, ctx) {
+    if (env.DB) ctx.waitUntil(importBatch(env).catch(e => console.log("import", e && e.stack || e)));
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const origin = request.headers.get("Origin") || "";
@@ -37,6 +42,24 @@ export default {
         if (!q) return json({ error: "q" }, 400, cors);
         const data = await dorarRaw(q);
         return json(data, 200, { ...cors, "Cache-Control": "public, max-age=86400" });
+      }
+
+      // ---- مكتبة كتب السنة: حالة التجهيز ----
+      if (url.pathname === "/status") {
+        return json(await libStatus(env), 200, cors);
+      }
+      // ---- تشغيل دفعة تجهيز يدوياً ----
+      if (url.pathname === "/import") {
+        if (!env.WEBHOOK_SECRET || url.searchParams.get("key") !== env.WEBHOOK_SECRET) return text("❌ key", 403);
+        if (!env.DB) return text("❌ لم تُربط قاعدة البيانات DB بعد.");
+        return json(await importBatch(env), 200, cors);
+      }
+      // ---- بحث في كتب السنة (للموقع) ----
+      if (url.pathname === "/books") {
+        const q = (url.searchParams.get("q") || "").trim().slice(0, 200);
+        if (!q || !env.DB) return json({ results: [], ready: false }, 200, cors);
+        const st = await libStatus(env);
+        return json({ ready: st.ready, results: await searchBooks(env, q) }, 200, cors);
       }
 
       // ---- فحص الاتصال بالدرر (للتشخيص) ----
@@ -126,6 +149,12 @@ async function handleUpdate(update, env) {
       "إعداد: محمد الأمين المرتجي الوافي — ادعوا له 🤍\n" + site);
   }
   if (t === "/site") return send(env, chat, "🔍 موقع التحقق من الحديث:\n" + site);
+  if (t === "/status") {
+    const st = await libStatus(env);
+    return send(env, chat, st.ready ? "📚 مكتبة كتب السنة التسعة جاهزة ✅ (" + st.done + " باباً)" :
+      st.db ? "📚 تجهيز مكتبة كتب السنة التسعة: " + st.done + " من " + st.total + " باباً (" + Math.round(st.done * 100 / st.total) + "%)" :
+      "⚠️ قاعدة البيانات غير مربوطة بعد.");
+  }
   if (t === "/diag") {
     const diag = []; let n = -1, err = "";
     try { n = parseDorar((await dorarRaw("انما الاعمال بالنيات", diag)).ahadith.result || "").length; } catch (e) { err = String(e.message || e); }
@@ -178,14 +207,34 @@ async function handleUpdate(update, env) {
 function formatReply(out, site, transcript) {
   const lines = [];
   if (transcript) lines.push("🎧 سمعتُ في المقطع:\n«" + clip(transcript, 300) + "»\n");
+  if (out.flags && out.flags.length) lines.push("🚩 في الرسالة علامات تحذير من الأحاديث المكذوبة: " + out.flags.join("، ") + ".\n");
   if (!out.items.length) {
     lines.push("❌ لم أجد في النص كلاماً منسوباً إلى النبي ﷺ يمكن البحث عنه.\nأرسل نص الحديث نفسه، أو سجّله بصوتك 🎤.");
   }
   for (const it of out.items) {
     lines.push("━━━━━━━━━━━━");
     lines.push("📌 «" + clip(it.query, 120) + "»");
+    const dorarLink = "https://dorar.net/hadith/search?q=" + encodeURIComponent(it.query);
     if (it.error) {
-      lines.push("⚠️ تعذّر الاتصال بالموسوعة الحديثية الآن، فلم أستطع التحقق.\nأعد الإرسال بعد قليل، أو ابحث مباشرة:\nhttps://dorar.net/hadith/search?q=" + encodeURIComponent(it.query));
+      lines.push("⚠️ تعذّر الاتصال بالموسوعة الحديثية الآن، فلم أستطع التحقق." +
+        (it.preparing ? "\n📚 مكتبة البوت من كتب السنة ما زالت قيد التجهيز." : "") +
+        "\nأعد الإرسال بعد قليل، أو ابحث مباشرة:\n" + dorarLink);
+      continue;
+    }
+    if (it.source === "books") {
+      if (it.notInBooks) {
+        lines.push("🟠 لم أجده في كتب السنة التسعة.\nهذا وحده لا يكفي للحكم عليه، فبعض الأحاديث في كتب أخرى.\nلا تنشره حتى تتحقق من الموسوعة الحديثية:\n" + dorarLink);
+        continue;
+      }
+      const exact = it.results[0].exact;
+      if (exact) lines.push("📚 من كتب السنة التسعة:");
+      else lines.push("🟠 لم أجد هذا النص بلفظه في كتب السنة التسعة.\nأقرب حديث وجدته (ليس هو نفس النص):\n⚠️ أي زيادة في رسالتك غير موجودة في الحديث أدناه لا تثبت به، فلا تنشرها.");
+      it.results.slice(0, exact ? 2 : 1).forEach((r, i) => {
+        lines.push((i ? "\n" : "") + BADGE[r.grade] + " «" + r.text.replace(/\s+/g, " ").trim().slice(0, 350) + "»");
+        lines.push("المصدر: " + BOOKS_AR[r.book] + " — رقم " + r.num);
+        if (r.gradeText) lines.push("الحكم: " + r.gradeText);
+      });
+      lines.push("للتوسع: " + dorarLink);
       continue;
     }
     if (!it.results.length) {
@@ -202,7 +251,9 @@ function formatReply(out, site, transcript) {
     });
   }
   lines.push("━━━━━━━━━━━━");
-  lines.push("المصدر: الموسوعة الحديثية — الدرر السنية");
+  const usedBooks = out.items.some(it => it.source === "books");
+  const usedDorar = out.items.some(it => it.source === "dorar");
+  lines.push(usedBooks && !usedDorar ? "المصدر: كتب السنة التسعة، مع أحكام الألباني وغيره" : "المصدر: الموسوعة الحديثية — الدرر السنية");
   lines.push("🔍 " + site);
   lines.push("إعداد: محمد الأمين المرتجي الوافي — ادعوا له 🤍");
   return lines.join("\n").slice(0, 4000);
@@ -215,16 +266,34 @@ const BADGE = { s: "🟢 صحيح:", h: "🔵 حسن:", d: "🟠 ضعيف:", m: 
 async function checkText(textIn, env) {
   const queries = await extractHadiths(textIn, env);
   const items = [];
+  let blocked = false;
+  const st = env.DB ? await libStatus(env).catch(() => ({ ready: false })) : { ready: false };
   for (const q of queries.slice(0, 3)) {
     let results = [], failed = 0, tries = 0;
-    for (const sq of shorten(q)) {
+    if (!blocked) for (const sq of shorten(q)) {
       tries++;
-      try { results = parseDorar((await dorarRaw(sq))?.ahadith?.result || ""); } catch (e) { failed++; results = []; console.log("dorar", e && e.message); }
+      try { results = parseDorar((await dorarRaw(sq))?.ahadith?.result || ""); }
+      catch (e) { failed++; results = []; console.log("dorar", e && e.message); if (/40[0-9]|429/.test(String(e && e.message))) { blocked = true; break; } }
       if (results.length) break;
     }
-    items.push({ query: q, results, error: !results.length && failed === tries });
+    const dorarFailed = blocked || (tries > 0 && failed === tries);
+    if (results.length) { items.push({ query: q, source: "dorar", results }); continue; }
+    if (!dorarFailed) { items.push({ query: q, source: "dorar", results: [] }); continue; }
+    if (st.ready) {
+      let books = [];
+      try { books = await searchBooks(env, q); } catch (e) { console.log("books", e && e.message); }
+      items.push({ query: q, source: "books", results: books, notInBooks: !books.length });
+      continue;
+    }
+    items.push({ query: q, results: [], error: true, preparing: !!env.DB });
   }
-  return { items };
+  const flags = [];
+  const tn = nk(textIn);
+  if (/انشر|شارك|ارسلها|ارسل ه|لا تجعلها تقف/.test(tn)) flags.push("طلب «انشرها» أو «أرسلها»");
+  if (/(من )?لم ي(نشر|رسل)|اثم|عليه ذنب/.test(tn)) flags.push("تهديد من لا ينشر");
+  if (/الف (قصر|حسنه|شهيد|حجه|عمره)|سبعين الف/.test(tn)) flags.push("أجر مبالغ فيه");
+  if (/ستسمع خبر|خلال \S+ (ايام|ساعات)/.test(tn)) flags.push("وعد بنتيجة سريعة");
+  return { items, flags };
 }
 
 async function dorarRaw(q, diag) {
@@ -320,6 +389,136 @@ function shorten(q) {
   if (w.length > 5) a.push(w.slice(0, 5).join(" "));
   if (w.length > 6) a.push(w.slice(2, 6).join(" "));
   return [...new Set(a)].filter(x => x.split(" ").length >= 2);
+}
+
+// ============================================================
+//  مكتبة كتب السنة التسعة (قاعدة D1 مع بحث نصي FTS5)
+//  المصدر: مشروع hadith-api المفتوح (fawazahmed0) — نصوص بلا تشكيل
+// ============================================================
+const PLAN = { bukhari: 98, muslim: 57, abudawud: 44, tirmidhi: 50, nasai: 52, ibnmajah: 38, malik: 62, nawawi: 2, qudsi: 2 };
+const PLAN_TOTAL = Object.values(PLAN).reduce((a, b) => a + b, 0);
+const BOOKS_AR = { bukhari: "صحيح البخاري", muslim: "صحيح مسلم", abudawud: "سنن أبي داود", tirmidhi: "جامع الترمذي", nasai: "سنن النسائي", ibnmajah: "سنن ابن ماجه", malik: "موطأ مالك", nawawi: "الأربعون النووية", qudsi: "الأحاديث القدسية" };
+const GRADER_AR = { "Al-Albani": "الألباني", "Zubair Ali Zai": "زبير علي زئي", "Shuaib Al Arnaut": "شعيب الأرناؤوط", "Muhammad Muhyi Al-Din Abdul Hamid": "محيي الدين عبد الحميد", "Ahmad Muhammad Shakir": "أحمد شاكر", "Bashar Awad Maarouf": "بشار عواد معروف", "Abu Ghuddah": "أبو غدة", "Muhammad Fouad Abd al-Baqi": "محمد فؤاد عبد الباقي", "Salim al-Hilali": "سليم الهلالي" };
+const GRADE_PHRASES = [
+  [/Sahih\s*-\s*Agreed Upon|Isnaad Sahih Agreed Upon/i, "صحيح، متفق عليه"], [/Sahih\s*-\s*Bukhari And Muslim/i, "صحيح، رواه الشيخان"],
+  [/^Sahih Muslim$/i, "صحيح، رواه مسلم"], [/^Sahih Bukhari$/i, "صحيح، رواه البخاري"],
+  [/Very Daif Isnaad/i, "إسناده ضعيف جداً"], [/Very Daif/i, "ضعيف جداً"], [/Daif Isnaad|Isnaad Daif|Sanad Daif/i, "إسناده ضعيف"],
+  [/Isnaad Sahih|Sahih Isnaad/i, "إسناده صحيح"], [/Isnaad Hasan|Hasan Isnaad/i, "إسناده حسن"], [/Hasan Sahih/i, "حسن صحيح"],
+  [/Sahih Lighairihi/i, "صحيح لغيره"], [/Hasan Lighairihi/i, "حسن لغيره"], [/Sahih Mutawatir/i, "صحيح متواتر"],
+];
+const GRADE_WORDS = { Sahih: "صحيح", Hasan: "حسن", Daif: "ضعيف", Mawdu: "موضوع", Batil: "باطل", Munkar: "منكر", Shadh: "شاذ", Mauquf: "موقوف", Muquf: "موقوف", Maqtu: "مقطوع", Mursal: "مرسل", Isnaad: "إسناده", Matn: "متنه", Hadith: "", Malool: "معلول" };
+function gradeAr(g) {
+  for (const [re, ar] of GRADE_PHRASES) if (re.test(g)) {
+    const rest = g.replace(re, "").replace(/[^A-Za-z]+/g, " ").trim();
+    return (ar + " " + rest.split(" ").map(w => GRADE_WORDS[w] ?? "").join(" ")).trim();
+  }
+  if (/\(\d/.test(g)) return /Muslim|Bukhari/.test(g) ? "صحيح، أصله في الصحيحين" : g;
+  const t = g.replace(/[^A-Za-z]+/g, " ").trim().split(" ").map(w => GRADE_WORDS[w] ?? w).join(" ").trim();
+  return t || g;
+}
+function gradeKeyEn(g) {
+  if (/Mawdu|Maudu|Batil|fabricat/i.test(g)) return "m";
+  if (/Daif|Munkar|Shadh|Malool/i.test(g)) return "d";
+  if (/Hasan/i.test(g)) return "h";
+  if (/Sahih/i.test(g)) return "s";
+  return "u";
+}
+function nk(x) { // تطبيع موحّد للنص المخزَّن ولنص البحث
+  return String(x).replace(/[\u064B-\u065F\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ؤ/g, "و").replace(/ئ/g, "ي")
+    .replace(/ة/g, "ه").replace(/ى/g, "ي").replace(/[^\u0621-\u064A\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+function rowOf(b, h) {
+  let key = "u", gt = "";
+  if (b === "bukhari" || b === "muslim") key = "s";
+  else if (h.grades && h.grades.length) {
+    const gs = h.grades.filter(x => x && x.grade && x.grade.trim() !== "-");
+    const alb = gs.find(x => /albani/i.test(x.name)) || gs[0];
+    if (alb) key = gradeKeyEn(alb.grade);
+    const pick = [alb, ...gs.filter(x => x !== alb)].filter(Boolean).slice(0, 2);
+    gt = pick.map(x => (GRADER_AR[x.name] || x.name) + ": " + gradeAr(x.grade)).join(" — ");
+  }
+  const full = String(h.text || "");
+  const q = full.indexOf('"');
+  let matn = q >= 0 && q < full.length - 30 ? full.slice(q + 1) : full;
+  matn = matn.replace(/["\s]+$/, "").slice(0, 600);
+  return { k: nk(full), t: matn, b, n: h.hadithnumber, g: key + "|" + gt };
+}
+const lit = v => typeof v === "number" ? String(v | 0) : "'" + String(v).replace(/'/g, "''") + "'";
+
+async function ensureSchema(env) {
+  await env.DB.batch([
+    env.DB.prepare("CREATE VIRTUAL TABLE IF NOT EXISTS h USING fts5(k, t UNINDEXED, b UNINDEXED, n UNINDEXED, g UNINDEXED, tokenize='unicode61', columnsize=0)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS prog (b TEXT, s INTEGER, PRIMARY KEY (b, s))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)"),
+  ]);
+}
+async function libStatus(env) {
+  if (!env.DB) return { db: false, ready: false, done: 0, total: PLAN_TOTAL };
+  try {
+    const f = await env.DB.prepare("SELECT v FROM meta WHERE k = 'ready'").first();
+    if (f && f.v === "1") return { db: true, ready: true, done: PLAN_TOTAL, total: PLAN_TOTAL };
+    const c = await env.DB.prepare("SELECT count(*) AS c FROM prog").first();
+    return { db: true, ready: false, done: c ? c.c : 0, total: PLAN_TOTAL };
+  } catch (e) { return { db: true, ready: false, done: 0, total: PLAN_TOTAL }; }
+}
+async function fetchSection(b, s) {
+  const f = "editions/ara-" + b + "1/sections/" + s + ".min.json";
+  const urls = ["https://cdn.jsdelivr.net/gh/fawazahmed0/hadith-api@1/" + f, "https://fastly.jsdelivr.net/gh/fawazahmed0/hadith-api@1/" + f, "https://raw.githubusercontent.com/fawazahmed0/hadith-api/1/" + f];
+  let last = "";
+  for (const u of urls) {
+    try { const r = await fetch(u); if (r.ok) return await r.json(); last = "status " + r.status; } catch (e) { last = String(e.message || e); }
+  }
+  throw new Error("section " + b + "/" + s + ": " + last);
+}
+async function importBatch(env, maxSections = 6, maxChars = 700000) {
+  await ensureSchema(env);
+  const ready = await env.DB.prepare("SELECT v FROM meta WHERE k = 'ready'").first();
+  if (ready && ready.v === "1") return { ready: true, done: PLAN_TOTAL, total: PLAN_TOTAL };
+  const doneRows = (await env.DB.prepare("SELECT b || ':' || s AS x FROM prog").all()).results || [];
+  const done = new Set(doneRows.map(r => r.x));
+  let sections = 0, chars = 0, added = 0;
+  const errors = [];
+  outer: for (const b of Object.keys(PLAN)) for (let s = 0; s < PLAN[b]; s++) {
+    if (done.has(b + ":" + s)) continue;
+    if (sections >= maxSections || chars >= maxChars) break outer;
+    let data;
+    try { data = await fetchSection(b, s); } catch (e) { errors.push(String(e.message || e)); sections++; continue; }
+    const rows = (data.hadiths || []).filter(h => h && h.text).map(h => rowOf(b, h));
+    const stmts = [];
+    let buf = [], size = 0;
+    const flush = () => { if (buf.length) stmts.push(env.DB.prepare("INSERT INTO h (k, t, b, n, g) VALUES " + buf.join(","))); buf = []; size = 0; };
+    for (const r of rows) {
+      const v = "(" + [lit(r.k), lit(r.t), lit(r.b), lit(r.n), lit(r.g)].join(",") + ")";
+      if (size + v.length > 38000) flush();
+      buf.push(v); size += v.length; chars += v.length;
+    }
+    flush();
+    stmts.push(env.DB.prepare("INSERT OR IGNORE INTO prog (b, s) VALUES (?, ?)").bind(b, s));
+    await env.DB.batch(stmts);
+    done.add(b + ":" + s); sections++; added += rows.length;
+  }
+  if (done.size >= PLAN_TOTAL) await env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('ready', '1')").run();
+  return { ready: done.size >= PLAN_TOTAL, done: done.size, total: PLAN_TOTAL, added, errors };
+}
+async function searchBooks(env, q) {
+  const w = nk(q).split(" ").filter(x => x.length > 1).slice(0, 12);
+  if (w.length < 2) return [];
+  const tries = [w.slice(0, 8), w.slice(0, 5), w.slice(1, 5), w.slice(2, 6), w.slice(0, 3)].filter(a => a.length >= 2);
+  const seen = new Set();
+  for (const ws of tries) {
+    const key = ws.join(" "); if (seen.has(key)) continue; seen.add(key);
+    for (const m of ['"' + key + '"', ws.map(x => '"' + x + '"').join(" ")]) {
+      const r = await env.DB.prepare("SELECT k, t, b, n, g FROM h WHERE h MATCH ? ORDER BY (b = 'bukhari' OR b = 'muslim') DESC, rank LIMIT 5").bind(m).all();
+      const res = (r.results || []).map(x => {
+        const [gk, gt] = String(x.g).split("|");
+        const kw = new Set(String(x.k).split(" "));
+        const cov = w.filter(y => kw.has(y)).length / w.length;
+        return { text: x.t, book: x.b, num: x.n, grade: gk || "u", gradeText: gt || "", exact: cov >= 0.85 };
+      }).sort((a, c) => c.exact - a.exact);
+      if (res.length) return res;
+    }
+  }
+  return [];
 }
 
 // ============================================================
