@@ -1,4 +1,4 @@
-
+// ============================================================
 //  تحقّق من الحديث — الخادم (Cloudflare Worker)
 //  © 2026 محمد الأمين المرتجي الوافي — جميع الحقوق محفوظة
 //
@@ -70,6 +70,17 @@ export default {
         return json(r, r.ok ? 200 : 429, cors);
       }
 
+      // ---- ترجمة نصوص النتائج إلى الفرنسية أو الإنجليزية ----
+      if (url.pathname === "/translate" && request.method === "POST") {
+        if (!allowed(origin, env)) return json({ error: "origin" }, 403, cors);
+        const body = await request.json().catch(() => ({}));
+        const to = body.to === "fr" ? "fr" : body.to === "en" ? "en" : "";
+        const texts = Array.isArray(body.texts) ? body.texts.slice(0, 12).map(x => String(x || "").slice(0, 1500)) : [];
+        if (!to || !texts.length || !env.AI) return json({ out: [] }, 200, cors);
+        const out = await Promise.all(texts.map(t => translateOne(env, ctx, t, to)));
+        return json({ out }, 200, cors);
+      }
+
       // ---- فحص الاتصال بالدرر (للتشخيص) ----
       if (url.pathname === "/test") {
         const q = (url.searchParams.get("q") || "انما الاعمال بالنيات").trim().slice(0, 200);
@@ -137,6 +148,24 @@ export default {
 // ============================================================
 //  تيليجرام
 // ============================================================
+// ===== الترجمة الآلية (Cloudflare AI) مع تخزين مؤقت =====
+async function translateOne(env, ctx, text, to) {
+  text = text.trim();
+  if (!text || !/[\u0600-\u06FF]/.test(text)) return text;
+  const h = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(to + "|" + text));
+  const key = new Request("https://cache.local/tr/" + [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, "0")).join(""));
+  const cache = caches.default;
+  const hit = await cache.match(key);
+  if (hit) return await hit.text();
+  try {
+    const r = await env.AI.run("@cf/meta/m2m100-1.2b", { text, source_lang: "ar", target_lang: to });
+    const out = (r && r.translated_text || "").trim();
+    if (!out) return "";
+    ctx.waitUntil(cache.put(key, new Response(out, { headers: { "Cache-Control": "public, max-age=2592000", "Content-Type": "text/plain; charset=utf-8" } })));
+    return out;
+  } catch (e) { return ""; }
+}
+
 async function handleUpdate(update, env) {
   const cq = update.callback_query;
   if (cq) {
