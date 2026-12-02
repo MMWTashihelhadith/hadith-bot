@@ -387,6 +387,9 @@ function parseDorar(html) {
 
 function gradeOf(g) {
   if (/موضوع|باطل|لا أصل|كذب|مكذوب/.test(g)) return "m";
+  if (/صحيح لغيره/.test(g)) return "s";
+  if (/حسن لغيره|يتقوى|فيتقوى|يرتقي|بشواهده|بمجموع طرقه/.test(g)) return "h";
+  if (/رجاله ثقات|رجاله رجال الصحيح|رجاله موثقون/.test(g) && !/ضعيف جدا|منكر/.test(g)) return "u";
   if (/ضعيف|منكر|شاذ|لا يصح|لم يثبت|مرسل|منقطع/.test(g)) return "d";
   if (/حسن/.test(g)) return "h";
   if (/صحيح|ثابت|متفق|أخرجه البخاري|أخرجه مسلم/.test(g)) return "s";
